@@ -17,7 +17,7 @@ class BillingController {
 
       const getDocDate = (doc) => {
         if (!doc) return null;
-        const raw = doc.createdAt || doc.date || doc.scheduledAt || doc.sentAt;
+        const raw = doc.timestamp || doc.createdAt || doc.date || doc.scheduledAt || doc.scheduledTime || doc.sentAt;
         if (raw) {
           const d = new Date(raw);
           if (!isNaN(d.getTime())) return d;
@@ -184,6 +184,23 @@ class BillingController {
         status: "disconnected"
       };
 
+      // Fetch Template categories mapping once for both current month and 12-month history
+      const templateCategoryMap = {};
+      try {
+        let templates = userId ? await WhatsAppTemplate.find({ userId }).lean().catch(() => []) : [];
+        if (templates.length === 0) {
+          templates = await WhatsAppTemplate.find({}).lean().catch(() => []);
+        }
+        templates.forEach(t => {
+          const cat = (t.category || "MARKETING").toUpperCase();
+          if (t.id) templateCategoryMap[t.id] = cat;
+          if (t._id) templateCategoryMap[String(t._id)] = cat;
+          if (t.name) templateCategoryMap[t.name] = cat;
+        });
+      } catch (tplErr) {
+        console.warn("Notice: WhatsApp template category lookup:", tplErr.message);
+      }
+
       try {
         // Find existing WhatsApp configuration for this user or workspace
         let waConfig = null;
@@ -222,15 +239,6 @@ class BillingController {
               console.warn("Notice: Meta phone verification lookup:", metaErr.message);
             }
           }
-
-          // Fetch Template categories mapping
-          const templates = await WhatsAppTemplate.find(userId ? { userId } : {}).lean().catch(() => []);
-          const templateCategoryMap = {};
-          templates.forEach(t => {
-            const cat = (t.category || "MARKETING").toUpperCase();
-            templateCategoryMap[t.id] = cat;
-            if (t.name) templateCategoryMap[t.name] = cat;
-          });
 
           // Aggregate current month's WhatsApp activity
           const currentMonthWaCamps = allWaCampaigns.filter(c => {
@@ -330,7 +338,14 @@ class BillingController {
 
         monthWaCamps.forEach(camp => {
           const sent = camp.sentCount || 0;
-          monthMarketingCount += sent;
+          const cat = templateCategoryMap[camp.templateId] || "MARKETING";
+          if (cat === "UTILITY") {
+            monthUtilityCount += sent;
+          } else if (cat === "AUTHENTICATION") {
+            monthAuthCount += sent;
+          } else {
+            monthMarketingCount += sent;
+          }
         });
 
         // Real 1-on-1 outbound WhatsApp chat messages in this specific calendar month
@@ -349,11 +364,13 @@ class BillingController {
           monthAuthCount * 0.12 +
           monthServiceCount * 0.30
         ).toFixed(2);
+        const waCostUSD = +(waCostINR / 83.5).toFixed(2);
 
         // Compute actual Brevo email cost (subscription fee if active, or per-credit fee)
         const emailCostINR = (brevoData.planType === 'subscription')
           ? (monthEmailSent > 0 || i === 0 ? 2087.50 : 0.00)
           : +(monthEmailSent * 0.09).toFixed(2);
+        const emailCostUSD = +(emailCostINR / 83.5).toFixed(2);
 
         const baseINR = +(waCostINR + emailCostINR).toFixed(2);
         const baseUSD = +(baseINR / 83.5).toFixed(2);
@@ -372,6 +389,16 @@ class BillingController {
           year: yNum,
           monthKey: monthKey,
           channel: "Combined (WhatsApp + Brevo)",
+          waCostINR,
+          waCostUSD,
+          emailCostINR,
+          emailCostUSD,
+          whatsappBreakdown: {
+            marketing: monthMarketingCount,
+            utility: monthUtilityCount,
+            authentication: monthAuthCount,
+            service: monthServiceCount
+          },
           baseCostINR: baseINR,
           baseCostUSD: baseUSD,
           forexChargeINR: forexINR,
